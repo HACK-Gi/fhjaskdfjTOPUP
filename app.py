@@ -20,7 +20,7 @@ current_transactions = {}
 
 # KHPay API configuration
 KHPAY_BASE_URL = 'https://khpay.site/api/v1/bakong'
-KHPAY_API_KEY = 'ak_YOUR_REAL_API_KEY'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
+KHPAY_API_KEY = 'ak_426c2edff5069c4a08aa25e8b9398bc47d476bea73fef0df'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
 KHPAY_HEADERS = {
     'Authorization': f'Bearer {KHPAY_API_KEY}',
     'Content-Type': 'application/json'
