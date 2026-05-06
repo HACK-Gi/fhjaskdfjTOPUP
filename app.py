@@ -20,14 +20,14 @@ current_transactions = {}
 
 # KHPay API configuration
 KHPAY_BASE_URL = 'https://khpay.site/api/v1/bakong'
-KHPAY_API_KEY = 'ak_426c2edff5069c4a08aa25e8b9398bc47d476bea73fef0df'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
+KHPAY_API_KEY = 'ak_YOUR_REAL_API_KEY'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
 KHPAY_HEADERS = {
     'Authorization': f'Bearer {KHPAY_API_KEY}',
     'Content-Type': 'application/json'
 }
 
 # Data Store API configuration
-DATA_STORE_URL = 'https://mengtopup.shop'
+DATA_STORE_URL = 'https://mengtopup.shop'  # Change this to your data store server URL
 
 # Admin authentication decorator
 def admin_required(f):
@@ -38,6 +38,37 @@ def admin_required(f):
             return "Unauthorized", 401
         return f(*args, **kwargs)
     return decorated_function
+
+# Load transactions from data store API
+def load_transactions():
+    try:
+        response = requests.get(f'{DATA_STORE_URL}/transactions?store=mengtopup', timeout=5)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException:
+        return {"pending": [], "expired": [], "completed": []}
+
+# Save transactions to data store API
+def save_transactions(transactions):
+    try:
+        response = requests.post(f'{DATA_STORE_URL}/transactions?store=mengtopup', 
+                               json=transactions, timeout=5)
+        response.raise_for_status()
+        return response.json().get('success', False)
+    except requests.RequestException:
+        return False
+
+# Add a single transaction to data store
+def add_transaction_to_store(transaction_data, status):
+    try:
+        response = requests.post(f'{DATA_STORE_URL}/transactions?store=mengtopup/add', 
+                               json={
+                                   'status': status,
+                                   'transaction': transaction_data
+                               }, timeout=5)
+        return response.status_code == 200
+    except requests.RequestException:
+        return False
 
 # ---------- ទិន្នន័យកញ្ចប់លំនាំដើម (Default Packages) ----------
 DEFAULT_PACKAGES = {
@@ -94,7 +125,7 @@ DEFAULT_PACKAGES = {
         {"name": "MEB", "price": 4.60, "package_id": "meb"}
     ],
     "ff": [
-        {"name": "25", "price": 0.01, "package_id": "25"},
+        {"name": "25", "price": 0.28, "package_id": "25"},
         {"name": "100", "price": 0.94, "package_id": "100"},
         {"name": "310", "price": 2.79, "package_id": "310"},
         {"name": "520", "price": 4.25, "package_id": "520"},
@@ -140,37 +171,6 @@ DEFAULT_PACKAGES = {
     "mcgg_special_offers": [],
     "mlph_special_offers": []
 }
-
-# Load transactions from data store API
-def load_transactions():
-    try:
-        response = requests.get(f'{DATA_STORE_URL}/transactions?store=mengtopup', timeout=5)
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException:
-        return {"pending": [], "expired": [], "completed": []}
-
-# Save transactions to data store API
-def save_transactions(transactions):
-    try:
-        response = requests.post(f'{DATA_STORE_URL}/transactions?store=mengtopup', 
-                               json=transactions, timeout=5)
-        response.raise_for_status()
-        return response.json().get('success', False)
-    except requests.RequestException:
-        return False
-
-# Add a single transaction to data store
-def add_transaction_to_store(transaction_data, status):
-    try:
-        response = requests.post(f'{DATA_STORE_URL}/transactions?store=mengtopup/add', 
-                               json={
-                                   'status': status,
-                                   'transaction': transaction_data
-                               }, timeout=5)
-        return response.status_code == 200
-    except requests.RequestException:
-        return False
 
 # Load packages from data store API, fallback to DEFAULT_PACKAGES
 def load_packages():
@@ -257,7 +257,7 @@ def mobile_legend_ph():
 def serve_static(filename):
     return send_from_directory('static', filename)
 
-# ========== QR GENERATION (Updated for KHPay) ==========
+
 @app.route('/generate_qr', methods=['POST'])
 def generate_qr():
     try:
@@ -361,7 +361,6 @@ def generate_qr():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# ========== CHECK PAYMENT (Updated for KHPay) ==========
 @app.route('/check_payment', methods=['POST'])
 def check_payment():
     try:
@@ -402,16 +401,25 @@ def check_payment():
                 'final': True
             })
         
-        # ----- KHPay Check -----
+        # ----- KHPay Polling -----
         note = f"Order {transaction_id}"
-        response = requests.get(
-            f'{KHPAY_BASE_URL}/transactions?limit=50',
-            headers=KHPAY_HEADERS,
-            timeout=5
-        )
-        if response.status_code != 200:
-            return jsonify({'status': 'ERROR', 'message': 'Failed to fetch transactions', 'final': False})
-        
+        try:
+            response = requests.get(
+                f'{KHPAY_BASE_URL}/transactions?limit=50',
+                headers=KHPAY_HEADERS,
+                timeout=10
+            )
+            print(f"KHPay status: {response.status_code}")
+            if response.status_code != 200:
+                print(f"KHPay response: {response.text}")
+                return jsonify({'status': 'ERROR', 'message': 'KHPay API error', 'final': False})
+        except requests.exceptions.Timeout:
+            return jsonify({'status': 'ERROR', 'message': 'KHPay timeout', 'final': False})
+        except requests.exceptions.ConnectionError:
+            return jsonify({'status': 'ERROR', 'message': 'KHPay connection error', 'final': False})
+        except Exception as e:
+            return jsonify({'status': 'ERROR', 'message': f'KHPay error: {str(e)}', 'final': False})
+
         data = response.json()
         transactions_list = data.get('data', [])
         
@@ -473,7 +481,6 @@ def check_payment():
                     'final': False
                 })
             else:
-                # Any other status (expired, failed) treat as expired
                 return jsonify({
                     'status': 'EXPIRED',
                     'message': 'ប្រតិបត្តិការបរាជ័យ ឬផុតកំណត់',
@@ -490,64 +497,7 @@ def check_payment():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# ========== TELEGRAM SENDER (Updated format) ==========
-def send_to_telegram(transaction):
-    """Send transaction details to Telegram"""
-    invoice_number = f"INVNO-S{datetime.now().strftime('%Y%m%d%H%M')}"
-    game_type = transaction.get('game_type', 'ml')
-    package_name = transaction.get('package', '')
-    
-    # Build command based on game
-    if game_type == 'ff':
-        process_chat_id = '-1003284732983'
-        process_text = f"ff {transaction['player_id']} {package_name}"
-    elif game_type == 'bloodstrike':
-        process_chat_id = '-1003284732983'
-        process_text = f"bloodstrike {transaction['player_id']} 0000 {package_name}"
-    elif game_type == 'pubg':
-        process_chat_id = '-1003284732983'
-        process_text = f"pubg {transaction['player_id']} 0000 {package_name}"
-    elif game_type == 'hok':
-        process_chat_id = '-1003284732983'
-        process_text = f"hok {transaction['player_id']} 0000 {package_name}"
-    elif game_type == 'mcgg':
-        process_chat_id = '-1003284732983'
-        process_text = f"magicchess {transaction['player_id']} {transaction['zone_id']} {package_name}"
-    elif game_type == 'mlph':
-        process_chat_id = '-1003284732983'
-        process_text = f"mlbbph {transaction['player_id']} {transaction['zone_id']} {package_name}"
-    else:  # Mobile Legends
-        process_chat_id = '-1003284732983'
-        process_text = f"mlbb {transaction['player_id']} {transaction['zone_id']} {package_name}"
-    
-    invoice_text = (
-        "Payment Successful\n"
-        f"📄 Invoice: {invoice_number}\n"
-        f"👤 Player ID: {transaction['player_id']}\n"
-        f"🌐 Zone ID: {transaction['zone_id']}\n"
-        f"🎮 Package: {package_name}\n"
-        f"💵 Amount: ${float(transaction['amount']):.2f}\n"
-        f"📅 Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-    )
-    
-    try:
-        requests.post(
-            'https://api.telegram.org/bot8441360171:AAF9SBXX7GJq9Th7cJLjT0YW-bRKq9SIRJs/sendMessage',
-            json={'chat_id': process_chat_id, 'text': process_text},
-            timeout=5
-        )
-        requests.post(
-            'https://api.telegram.org/bot8441360171:AAF9SBXX7GJq9Th7cJLjT0YW-bRKq9SIRJs/sendMessage',
-            json={'chat_id': '-1003157989347', 'text': invoice_text, 'parse_mode': 'Markdown'},
-            timeout=5
-        )
-        return invoice_number
-    except Exception as e:
-        print(f"Error sending to Telegram: {e}")
-        return None
-
-# ========== REMAINING ORIGINAL ROUTES (unchanged) ==========
-
+# Update the admin_packages and admin_special_offers routes to include HOK
 @app.route('/admin/packages')
 @admin_required
 def admin_packages():
@@ -566,9 +516,11 @@ def admin_packages():
             "mlph": []
         }
     
+    # Validate package structure
     for game_type in ['ml', 'ff', 'pubg', 'hok', 'bloodstrike', 'mcgg', 'mlph']:
         if not isinstance(packages.get(game_type, []), list):
             packages[game_type] = []
+            app.logger.warning(f"Invalid package format for {game_type}, reset to empty list")
     
     return render_template('admin_packages.html', 
                          ml_packages=packages.get('ml', []),
@@ -597,10 +549,12 @@ def admin_special_offers():
             "mlph_special_offers": []
         }
     
+    # Validate special offers structure
     for game_type in ['ml', 'ff', 'pubg', 'hok', 'bloodstrike', 'mcgg', 'mlph']:
         offer_key = f"{game_type}_special_offers"
         if not isinstance(packages.get(offer_key, []), list):
             packages[offer_key] = []
+            app.logger.warning(f"Invalid special offers format for {game_type}, reset to empty list")
     
     return render_template('admin_special_offers.html',
         ml_offers=packages.get("ml_special_offers", []),
@@ -629,6 +583,7 @@ def update_package():
         except ValueError:
             return jsonify({'error': 'Price must be a number'}), 400
 
+        # Update via API
         response = requests.post(f'{DATA_STORE_URL}/packages/update?store=mengtopup', 
                                json={
                                    'game_type': game_type,
@@ -650,6 +605,7 @@ def get_packages():
     try:
         packages = load_packages()
         
+        # Ensure all required keys exist
         required_keys = [
             'ml', 'ff', 'pubg', 'hok', 'bloodstrike', 'mcgg', 'mlph',
             'ml_special_offers', 'ff_special_offers', 'pubg_special_offers',
@@ -699,6 +655,7 @@ def update_special_offer():
         except ValueError:
             return jsonify({'error': 'Price must be a number'}), 400
 
+        # Update via API
         response = requests.post(f'{DATA_STORE_URL}/packages/update?store=mengtopup', 
                                json={
                                    'game_type': game_type,
@@ -717,19 +674,23 @@ def update_special_offer():
 
 @app.route('/transactions')
 def transactions_page():
+    """Display transactions page for users"""
     return render_template('transactions.html')
 
 @app.route('/api/transactions')
 def api_transactions():
+    """API endpoint to get transactions data"""
     try:
         transactions = load_transactions()
         
+        # Combine all transactions and sort by timestamp (newest first)
         all_txns = []
         for status in ['pending', 'completed', 'expired']:
             for txn in transactions.get(status, []):
                 txn['status'] = status
                 all_txns.append(txn)
         
+        # Sort by timestamp, newest first
         all_txns.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
         
         return jsonify({
@@ -742,6 +703,76 @@ def api_transactions():
             'success': False,
             'error': str(e)
         }), 500
+
+def send_to_telegram(transaction):
+    """Send transaction details to Telegram"""
+    # Generate invoice number
+    invoice_number = f"INVNO-S{datetime.now().strftime('%Y%m%d%H%M')}"
+    
+    game_type = transaction.get('game_type', 'ml')
+    package_name = transaction.get('package', '')
+
+    # Determine processing channel and format
+    if game_type == 'ff':  # Free Fire
+       process_chat_id = '-1003284732983'
+       process_text = f"ff {transaction['player_id']} {package_name}"
+    elif game_type == 'bloodstrike':
+       process_chat_id = '-1003284732983'
+       process_text = f"bloodstrike {transaction['player_id']} 0000 {package_name}"
+    elif game_type == 'pubg':  # PUBG Mobile
+       process_chat_id = '-1003284732983'
+       process_text = f"pubg {transaction['player_id']} 0000 {package_name}"
+    elif game_type == 'hok':  # HONOR OF KING
+       process_chat_id = '-1003284732983'
+       process_text = f"hok {transaction['player_id']} 0000 {package_name}"
+    elif game_type == 'mcgg':  # Magic Chess: Go Go
+       process_chat_id = '-1003284732983'
+       process_text = f"magicchess {transaction['player_id']} {transaction['zone_id']} {package_name}"
+    elif game_type == 'mlph':  # Mobile Legend PH
+       process_chat_id = '-1003284732983'
+       process_text = f"mlbbph {transaction['player_id']} {transaction['zone_id']} {package_name}"
+    else:  # Mobile Legends (default)
+       process_chat_id = '-1003284732983'
+       process_text = f"mlbb {transaction['player_id']} {transaction['zone_id']} {package_name}"
+    
+    # Create invoice message
+    invoice_text = (
+        "Payment Successful\n"
+        f"📄 Invoice: {invoice_number}\n"
+        f"👤 Player ID: {transaction['player_id']}\n"
+        f"🌐 Zone ID: {transaction['zone_id']}\n"
+        f"🎮 Package: {package_name}\n"
+        f"💵 Amount: ${float(transaction['amount']):.2f}\n"
+        f"📅 Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    )
+    
+    try:
+        # Send to processing channel with timeout
+        requests.post(
+            'https://api.telegram.org/bot8441360171:AAF9SBXX7GJq9Th7cJLjT0YW-bRKq9SIRJs/sendMessage',
+            json={
+                'chat_id': process_chat_id,
+                'text': process_text
+            },
+            timeout=5
+        )
+        
+        # Send to invoice channel with timeout
+        requests.post(
+            'https://api.telegram.org/bot8441360171:AAF9SBXX7GJq9Th7cJLjT0YW-bRKq9SIRJs/sendMessage',
+            json={
+                'chat_id': '-1003157989347',
+                'text': invoice_text,
+                'parse_mode': 'Markdown'
+            },
+            timeout=5
+        )
+        
+        return invoice_number
+        
+    except Exception as e:
+        print(f"Error sending to Telegram: {e}")
+        return None
 
 if __name__ == '__main__':
     app.run()
