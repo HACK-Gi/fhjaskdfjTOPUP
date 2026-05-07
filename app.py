@@ -18,14 +18,6 @@ api_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlkIjoiMmEyMDE3Mz
 khqr = KHQR(api_token)
 current_transactions = {}
 
-# KHPay API configuration
-KHPAY_BASE_URL = 'https://khpay.site/api/v1/bakong'
-KHPAY_API_KEY = 'ak_91b26bb308d4fe517aaa9dbb5592ab2d837b04890a2b198c'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
-KHPAY_HEADERS = {
-    'Authorization': f'Bearer {KHPAY_API_KEY}',
-    'Content-Type': 'application/json'
-}
-
 # Data Store API configuration
 DATA_STORE_URL = 'https://mengtopup.shop'  # Change this to your data store server URL
 
@@ -172,19 +164,22 @@ DEFAULT_PACKAGES = {
     "mlph_special_offers": []
 }
 
-# Load packages from data store API, fallback to DEFAULT_PACKAGES
 def load_packages():
+    """ទាញយក packages ពី Data Store API បើមិនបាន ប្រើ DEFAULT_PACKAGES"""
     try:
         response = requests.get(f'{DATA_STORE_URL}/packages?store=mengtopup', timeout=5)
         response.raise_for_status()
         data = response.json()
-        # Ensure all keys exist by filling missing ones with defaults
+        # Ensure all keys exist
         for key in DEFAULT_PACKAGES:
             if key not in data:
                 data[key] = DEFAULT_PACKAGES[key]
         return data
     except requests.RequestException:
+        # Return default packages if API is unavailable
         return DEFAULT_PACKAGES
+        
+# ... rest of the original code follows (unchanged except for load_packages) ...
 
 # Add this route to app.py
 @app.route('/admin')
@@ -253,6 +248,7 @@ def magic_chess_go_go():
 def mobile_legend_ph():
     return render_template('index.html')
 
+
 @app.route('/static/<path:filename>')
 def serve_static(filename):
     return send_from_directory('static', filename)
@@ -301,10 +297,10 @@ def generate_qr():
         if not valid_price:
             return jsonify({'error': 'Package price does not match selected amount'}), 400
 
-        # Generate transaction ID with milliseconds
-        transaction_id = f"TRX{int(time.time() * 1000)}"
+        # Generate transaction ID
+        transaction_id = f"TRX{int(time.time())}"
         
-        # Create QR data with bill_number as note (for KHPay tracking)
+        # Create QR data
         qr_data = khqr.create_qr(
             bank_account='meng_topup@aclb',
             merchant_name='Meng Topup',
@@ -313,10 +309,13 @@ def generate_qr():
             currency='USD',
             store_label='MShop',
             phone_number='855976666666',
-            bill_number=f'Order {transaction_id}',  # <-- KHPay note
+            bill_number=transaction_id,
             terminal_label='Cashier-01',
             static=False
         )
+        
+        # Generate MD5 hash for verification
+        md5_hash = khqr.generate_md5(qr_data)
         
         # Generate QR image
         qr_img = qrcode.make(qr_data)
@@ -325,10 +324,11 @@ def generate_qr():
         img_io.seek(0)
         qr_base64 = base64.b64encode(img_io.getvalue()).decode('utf-8')
         
-        # Store current transaction (no md5_hash!)
+        # Store current transaction 
         expiry = datetime.now() + timedelta(minutes=3)
         current_transactions[transaction_id] = {
             'amount': amount,
+            'md5_hash': md5_hash,
             'expiry': expiry.isoformat(),
             'player_id': player_id,
             'zone_id': zone_id,
@@ -336,26 +336,12 @@ def generate_qr():
             'game_type': game_type
         }
         
-        # Optional: request KHPay deeplink
-        deeplink = None
-        try:
-            r = requests.post(f'{KHPAY_BASE_URL}/deeplink', headers=KHPAY_HEADERS, json={
-                'qr': qr_data,
-                'callback': 'https://yourdomain.com/paid',
-                'app_name': 'Meng Topup'
-            }, timeout=5)
-            if r.status_code == 200:
-                deeplink = r.json().get('data', {}).get('deeplink')
-        except:
-            pass
-        
         return jsonify({
             'success': True,
             'qr_image': qr_base64,
             'transaction_id': transaction_id,
             'amount': amount,
-            'expiry': expiry.isoformat(),
-            'deeplink': deeplink
+            'expiry': expiry.isoformat()
         })
         
     except Exception as e:
@@ -366,17 +352,18 @@ def check_payment():
     try:
         transaction_id = request.form['transaction_id']
         
-        # Check if transaction is already completed in data store
+        # First, check if transaction is already completed in data store
         transactions = load_transactions()
         completed_transactions = [t for t in transactions['completed'] if t['transaction_id'] == transaction_id]
         
         if completed_transactions:
             completed_txn = completed_transactions[0]
+            # If already completed, return final status without further checking
             return jsonify({
                 'status': 'COMPLETED',
                 'message': f'Payment of ${completed_txn["amount"]:.2f} was already processed!',
                 'amount': completed_txn["amount"],
-                'final': True
+                'final': True  # Add flag to indicate this is final status
             })
         
         # Check if transaction exists in current session
@@ -387,6 +374,7 @@ def check_payment():
         
         # Check if expired
         if datetime.now() > datetime.fromisoformat(transaction['expiry']):
+            # Move to expired if not already there
             if not any(t['transaction_id'] == transaction_id for t in transactions['expired']):
                 transactions['expired'].append({
                     **transaction,
@@ -395,44 +383,23 @@ def check_payment():
                     'timestamp': datetime.now().isoformat()
                 })
                 save_transactions(transactions)
+                
             return jsonify({
                 'status': 'EXPIRED',
-                'message': 'QR កូដ បានផុតកំណត់ហើយ',
-                'final': True
+                'message': 'QR​ កូដ បានផុតកំណត់ហើយ។',
+                'final': True  # Final status for expired
             })
         
-        # ----- KHPay Polling -----
-        note = f"Order {transaction_id}"
-        try:
-            response = requests.get(
-                f'{KHPAY_BASE_URL}/transactions?limit=50',
-                headers=KHPAY_HEADERS,
-                timeout=10
-            )
-            print(f"KHPay status: {response.status_code}")
-            if response.status_code != 200:
-                print(f"KHPay response: {response.text}")
-                return jsonify({'status': 'ERROR', 'message': 'KHPay API error', 'final': False})
-        except requests.exceptions.Timeout:
-            return jsonify({'status': 'ERROR', 'message': 'KHPay timeout', 'final': False})
-        except requests.exceptions.ConnectionError:
-            return jsonify({'status': 'ERROR', 'message': 'KHPay connection error', 'final': False})
-        except Exception as e:
-            return jsonify({'status': 'ERROR', 'message': f'KHPay error: {str(e)}', 'final': False})
-
-        data = response.json()
-        transactions_list = data.get('data', [])
+        md5_hash = transaction['md5_hash']
         
-        # Match by note
-        matched = None
-        for t in transactions_list:
-            if t.get('note') == note:
-                matched = t
-                break
+        # Use the new API endpoint to check payment status
+        response = requests.get(f"http://www.angkerith.dev/bakong_md5?md5={md5_hash}", timeout=5)
         
-        if matched:
-            status = matched.get('status', '').lower()
-            if status == 'paid':
+        if response.status_code == 200:
+            payment_data = response.json()
+            status = payment_data.get('status', 'UNPAID')
+            
+            if status == "PAID":
                 amount = transaction['amount']
                 
                 # Move to completed
@@ -444,18 +411,21 @@ def check_payment():
                     'telegram_sent': False
                 }
                 transactions['completed'].append(completed_transaction)
+                # Remove from pending if exists
                 transactions['pending'] = [t for t in transactions['pending'] 
                                          if t['transaction_id'] != transaction_id]
                 save_transactions(transactions)
                 
+                # Send to Telegram only once
                 send_to_telegram(completed_transaction)
                 
-                # Mark telegram sent
+                # Update transaction to mark Telegram as sent
                 for t in transactions['completed']:
                     if t['transaction_id'] == transaction_id:
                         t['telegram_sent'] = True
                 save_transactions(transactions)
                 
+                # Remove from current transactions to prevent future checks
                 if transaction_id in current_transactions:
                     del current_transactions[transaction_id]
                 
@@ -463,9 +433,10 @@ def check_payment():
                     'status': 'PAID',
                     'message': f'Payment of ${amount:.2f} បានទទួលប្រាក់!',
                     'amount': amount,
-                    'final': True
+                    'final': True  # This is the final status
                 })
-            elif status == 'pending':
+                
+            elif status == "UNPAID":
                 # Add to pending if not already there
                 if not any(t['transaction_id'] == transaction_id for t in transactions['pending']):
                     transactions['pending'].append({
@@ -475,24 +446,24 @@ def check_payment():
                         'timestamp': datetime.now().isoformat()
                     })
                     save_transactions(transactions)
+                    
                 return jsonify({
                     'status': 'UNPAID',
                     'message': 'មិនទាន់ទូទាត់ប្រាក់',
-                    'final': False
+                    'final': False  # Can continue checking
                 })
             else:
                 return jsonify({
-                    'status': 'EXPIRED',
-                    'message': 'ប្រតិបត្តិការបរាជ័យ ឬផុតកំណត់',
-                    'final': True
+                    'status': 'ERROR',
+                    'message': f'Status: {status}',
+                    'final': False
                 })
-        
-        # Not found in KHPay
-        return jsonify({
-            'status': 'UNPAID',
-            'message': 'មិនទាន់ទូទាត់ប្រាក់',
-            'final': False
-        })
+        else:
+            return jsonify({
+                'status': 'ERROR',
+                'message': 'Failed to check payment status',
+                'final': False
+            })
             
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -627,7 +598,6 @@ def get_packages():
             "hok": [],
             "bloodstrike": [],
             "mcgg": [],
-            "mlph": [],
             "ml_special_offers": [],
             "ff_special_offers": [],
             "pubg_special_offers": [],
@@ -709,33 +679,40 @@ def send_to_telegram(transaction):
     # Generate invoice number
     invoice_number = f"INVNO-S{datetime.now().strftime('%Y%m%d%H%M')}"
     
+    # Load packages data
+    try:
+        packages_data = load_packages()
+    except Exception:
+        packages_data = {}
+    
+    # Get package name (the item name from default_packages, e.g., "55", "Weekly")
     game_type = transaction.get('game_type', 'ml')
     package_name = transaction.get('package', '')
-
-    # Determine processing channel and format
-    if game_type == 'ff':  # Free Fire
-       process_chat_id = '-1003284732983'
-       process_text = f"ff {transaction['player_id']} {package_name}"
-    elif game_type == 'bloodstrike':
-       process_chat_id = '-1003284732983'
-       process_text = f"bloodstrike {transaction['player_id']} 0000 {package_name}"
-    elif game_type == 'pubg':  # PUBG Mobile
-       process_chat_id = '-1003284732983'
-       process_text = f"pubg {transaction['player_id']} 0000 {package_name}"
-    elif game_type == 'hok':  # HONOR OF KING
-       process_chat_id = '-1003284732983'
-       process_text = f"hok {transaction['player_id']} 0000 {package_name}"
-    elif game_type == 'mcgg':  # Magic Chess: Go Go
-       process_chat_id = '-1003284732983'
-       process_text = f"magicchess {transaction['player_id']} {transaction['zone_id']} {package_name}"
-    elif game_type == 'mlph':  # Mobile Legend PH
-       process_chat_id = '-1003284732983'
-       process_text = f"mlbbph {transaction['player_id']} {transaction['zone_id']} {package_name}"
-    else:  # Mobile Legends (default)
-       process_chat_id = '-1003284732983'
-       process_text = f"mlbb {transaction['player_id']} {transaction['zone_id']} {package_name}"
     
-    # Create invoice message
+    # Determine processing channel and format according to new structure
+    if game_type == 'ff':  # Free Fire
+        process_chat_id = '-1003998311429'
+        process_text = f"ff {transaction['player_id']} {package_name}"
+    elif game_type == 'bloodstrike':
+        process_chat_id = '-1003998311429'
+        process_text = f"bloodstrike {transaction['player_id']} 0000 {package_name}"
+    elif game_type == 'pubg':  # PUBG Mobile
+        process_chat_id = '-1003998311429'
+        process_text = f"pubg {transaction['player_id']} 0000 {package_name}"
+    elif game_type == 'hok':  # HONOR OF KING
+        process_chat_id = '-1003998311429'
+        process_text = f"hok {transaction['player_id']} 0000 {package_name}"
+    elif game_type == 'mcgg':  # Magic Chess: Go Go
+        process_chat_id = '-1003998311429'
+        process_text = f"magicchess {transaction['player_id']} {transaction['zone_id']} {package_name}"
+    elif game_type == 'mlph':  # Mobile Legend PH
+        process_chat_id = '-1003998311429'
+        process_text = f"mlbbph {transaction['player_id']} {transaction['zone_id']} {package_name}"
+    else:  # Mobile Legends (default)
+        process_chat_id = '-1003998311429'
+        process_text = f"mlbb {transaction['player_id']} {transaction['zone_id']} {package_name}"
+    
+    # Create invoice message               
     invoice_text = (
         "Payment Successful\n"
         f"📄 Invoice: {invoice_number}\n"
@@ -749,7 +726,7 @@ def send_to_telegram(transaction):
     try:
         # Send to processing channel with timeout
         requests.post(
-            'https://api.telegram.org/bot8441360171:AAF9SBXX7GJq9Th7cJLjT0YW-bRKq9SIRJs/sendMessage',
+            'https://api.telegram.org/bot8218348626:AAHHMxBKNC-iz3midb86aJsG8ueBX6juxuw/sendMessage',
             json={
                 'chat_id': process_chat_id,
                 'text': process_text
@@ -759,9 +736,9 @@ def send_to_telegram(transaction):
         
         # Send to invoice channel with timeout
         requests.post(
-            'https://api.telegram.org/bot8441360171:AAF9SBXX7GJq9Th7cJLjT0YW-bRKq9SIRJs/sendMessage',
+            'https://api.telegram.org/bot8218348626:AAHHMxBKNC-iz3midb86aJsG8ueBX6juxuw/sendMessage',
             json={
-                'chat_id': '-1003157989347',
+                'chat_id': '-1003998311429',
                 'text': invoice_text,
                 'parse_mode': 'Markdown'
             },
@@ -773,6 +750,5 @@ def send_to_telegram(transaction):
     except Exception as e:
         print(f"Error sending to Telegram: {e}")
         return None
-
 if __name__ == '__main__':
     app.run()
