@@ -13,7 +13,7 @@ from functools import wraps
 app = Flask(__name__)
 
 # KHPay API configuration (NEW)
-KHPAY_API_KEY = 'ak_426c2edff5069c4a08aa25e8b9398bc47d476bea73fef0df'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
+KHPAY_API_KEY = 'ak_b29e49c3d5c021d96fe3a6eaf0480903c5b1f6c4522fb646'   # <--- ជំនួសដោយ API Key ពិតរបស់អ្នក!
 KHPAY_BASE_URL = 'https://khpay.site/api/v1'
 KHPAY_HEADERS = {
     'Authorization': f'Bearer {KHPAY_API_KEY}',
